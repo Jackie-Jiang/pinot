@@ -22,7 +22,9 @@ import com.google.common.base.Preconditions;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import javax.annotation.Nullable;
@@ -112,6 +114,11 @@ public class FilterPlanNode implements PlanNode {
   private ImmutableRoaringBitmap _requiredVectorDocIds;
   /// Number of documents the filter covers, or -1 until the plan runs and reads it from the segment.
   private int _numDocs;
+  /// Number of searchable documents of each text index the filter has a predicate on, or `null` until the first one
+  /// is read. A consuming segment can refresh an index while the plan is built, so the number is read once per index
+  /// for the predicates on it to search the same documents.
+  @Nullable
+  private Map<TextIndexReader, Integer> _numSearchableDocs;
 
   // Cache the predicate evaluators
   private final List<Pair<Predicate, PredicateEvaluator>> _predicateEvaluators = new ArrayList<>(4);
@@ -229,6 +236,15 @@ public class FilterPlanNode implements PlanNode {
         constructPhysicalOperator(_rowFilter, numDocs, schema, Integer.MAX_VALUE);
     _predicateEvaluators.subList(numPredicateEvaluators, _predicateEvaluators.size()).clear();
     return rowFilterOperator;
+  }
+
+  /// Returns the number of documents the given text index searches, which is read once per index.
+  private int getNumSearchableDocs(TextIndexReader textIndexReader, int numDocs) {
+    if (_numSearchableDocs == null) {
+      _numSearchableDocs = new IdentityHashMap<>(2);
+    }
+    return _numSearchableDocs.computeIfAbsent(textIndexReader,
+        k -> TextMatchFilterOperator.getNumSearchableDocs(k, numDocs));
   }
 
   /// Returns a mapping from predicates to their evaluators.
@@ -551,13 +567,9 @@ public class FilterPlanNode implements PlanNode {
                     numDocs);
               }
 
-              if (textIndexReader.isMultiColumn()) {
-                return new TextMatchFilterOperator(column, textIndexReader, (TextMatchPredicate) predicate, numDocs,
-                    _queryContext);
-              } else {
-                return new TextMatchFilterOperator(textIndexReader, (TextMatchPredicate) predicate, numDocs,
-                    _queryContext);
-              }
+              return new TextMatchFilterOperator(textIndexReader.isMultiColumn() ? column : null, textIndexReader,
+                  (TextMatchPredicate) predicate, numDocs, getNumSearchableDocs(textIndexReader, numDocs),
+                  _queryContext);
             case REGEXP_LIKE:
               // PredicateEvaluatorProvider handles FST/IFST upgrade internally when the dictionary is usable for
               // filtering and a matching text index exists on the data source.
